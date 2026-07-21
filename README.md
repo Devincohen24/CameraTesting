@@ -15,6 +15,12 @@ For each hand it sees, it:
 - counts how many **fingers** you are holding up
 - shows a live **FPS** readout
 
+Landmark positions are smoothed (`--smoothing`, default `0.5`) and the finger
+count is debounced (`--finger-debounce-frames`, default `3`) so detection
+jitter doesn't make the skeleton shake or the finger count flicker. The
+motion trail also stays glued to one physical hand instead of jumping when
+MediaPipe's internal hand ordering swaps between hands.
+
 ### `face_tracker.py` — face tracking + emotion
 
 Tracks your face with the 468-point **Face Mesh** and estimates your emotion
@@ -119,6 +125,9 @@ python hand_tracker.py
 python hand_tracker.py --camera 1      # use a different camera (default 0)
 python hand_tracker.py --max-hands 1   # track only one hand
 python hand_tracker.py --trail-length 80
+python hand_tracker.py --smoothing 0.7               # smoother but laggier tracking
+python hand_tracker.py --smoothing 0                 # raw/unsmoothed landmarks
+python hand_tracker.py --finger-debounce-frames 6     # steadier finger count, slower to react
 ```
 
 Face tracking + emotion:
@@ -181,3 +190,10 @@ pytest tests/
   inside most containers.
 - **macOS** — the first run will prompt for camera permission
   (System Settings → Privacy & Security → Camera).
+- **Tracking looks shaky or the finger count flickers** — raise `--smoothing`
+  (e.g. `0.7`) and/or `--finger-debounce-frames` (e.g. `6`). Also try more
+  even, direct lighting on your hands and a plain background; MediaPipe's
+  own detection gets noisier in low light or with a cluttered background,
+  and no amount of smoothing fully fixes noisy input.
+- **Tracking feels laggy** — lower `--smoothing` (or set it to `0`) to trade
+  stability for responsiveness.

@@ -18,6 +18,8 @@ Run:
   python hand_tracker.py                 # default camera (index 0)
   python hand_tracker.py --camera 1      # pick a different camera
   python hand_tracker.py --max-hands 1   # track a single hand
+  python hand_tracker.py --smoothing 0.7 # smoother but laggier tracking
+  python hand_tracker.py --smoothing 0   # raw/unsmoothed landmarks
 
 Optional: hand-to-MIDI chord mapper (see hand_chord_mapper.py)
   python hand_tracker.py --midi                    # right hand = root note,
@@ -36,38 +38,54 @@ from collections import deque
 import cv2
 import mediapipe as mp
 
-# MediaPipe landmark indices for the fingertips and the joints just below them.
-# Order: thumb, index, middle, ring, pinky.
-FINGERTIP_IDS = [4, 8, 12, 16, 20]
-FINGER_PIP_IDS = [3, 6, 10, 14, 18]
+from hand_geometry import classify_finger_shape
+from zone_utils import Debouncer
+
 INDEX_FINGERTIP_ID = 8
 
 
-def count_raised_fingers(landmarks, handedness_label):
-    """Estimate how many fingers are raised for a single hand.
-
-    landmarks is the list of normalized landmarks for one hand.
-    handedness_label is "Left" or "Right" (needed for the thumb test).
+class LandmarkSmoother:
+    """Exponential moving average over each hand's landmark positions, keyed
+    by handedness label, to damp per-frame detection jitter (the visible
+    "shakiness" of the skeleton/fingertip/finger-count) without adding much
+    lag. Mutates the landmark list in place so every downstream consumer
+    (drawing, finger classification) sees the same smoothed pose.
     """
-    raised = 0
 
-    # Thumb: compare x of tip vs the joint below it. The direction depends on
-    # which hand it is (and the image is mirrored, see main()).
-    tip = landmarks[FINGERTIP_IDS[0]]
-    pip = landmarks[FINGER_PIP_IDS[0]]
-    if handedness_label == "Right":
-        if tip.x < pip.x:
-            raised += 1
-    else:
-        if tip.x > pip.x:
-            raised += 1
+    def __init__(self, alpha=0.5):
+        # Weight kept on the previous smoothed pose; higher = smoother but
+        # laggier, 0 disables smoothing entirely.
+        self.alpha = min(max(alpha, 0.0), 0.95)
+        self._prev = {}
 
-    # Other four fingers: tip is above (smaller y) the joint below it when raised.
-    for tip_id, pip_id in zip(FINGERTIP_IDS[1:], FINGER_PIP_IDS[1:]):
-        if landmarks[tip_id].y < landmarks[pip_id].y:
-            raised += 1
+    def smooth(self, label, landmark_list):
+        if self.alpha <= 0.0:
+            return
+        prev = self._prev.get(label)
+        if prev is not None and len(prev) == len(landmark_list):
+            a = self.alpha
+            for lm, (px, py, pz) in zip(landmark_list, prev):
+                lm.x = a * px + (1 - a) * lm.x
+                lm.y = a * py + (1 - a) * lm.y
+                lm.z = a * pz + (1 - a) * lm.z
+        self._prev[label] = [(lm.x, lm.y, lm.z) for lm in landmark_list]
 
-    return raised
+    def prune(self, seen_labels):
+        """Drop state for hands no longer in frame, so a new physical hand
+        that later takes the same label doesn't inherit stale smoothing."""
+        for label in list(self._prev):
+            if label not in seen_labels:
+                del self._prev[label]
+
+
+def count_raised_fingers(landmarks):
+    """Count extended fingers using the same palm-relative, rotation-
+    invariant classification the chord mapper uses (hand_geometry.
+    classify_finger_shape), rather than a naive absolute "tip.y < pip.y"
+    test - that check flickers constantly whenever the hand is tilted or
+    rolled relative to the camera, which is most of the time in casual use.
+    """
+    return sum(classify_finger_shape(landmarks))
 
 
 def main():
@@ -82,6 +100,12 @@ def main():
                         help="Minimum tracking confidence (default: 0.5).")
     parser.add_argument("--trail-length", type=int, default=48,
                         help="How many points of motion trail to keep (default: 48).")
+    parser.add_argument("--smoothing", type=float, default=0.5,
+                        help="Landmark smoothing strength in [0, 0.95] to reduce jitter "
+                             "in the skeleton/fingertip/finger count (0 disables; default 0.5).")
+    parser.add_argument("--finger-debounce-frames", type=int, default=3,
+                        help="Consecutive stable frames required before the displayed "
+                             "finger count changes (default: 3).")
     parser.add_argument("--midi", action="store_true",
                         help="Enable the hand-to-chord MIDI mapper (right hand = root "
                              "note, left hand shape = chord quality, fast motion = strum).")
@@ -138,6 +162,13 @@ def main():
 
     # Motion trail of the index fingertip (in pixel coordinates).
     trail = deque(maxlen=max(1, args.trail_length))
+    # Which hand label the trail is currently glued to, so it tracks one
+    # consistent physical hand instead of jumping whenever MediaPipe's
+    # detection order swaps between hands frame to frame.
+    trail_hand_label = None
+
+    smoother = LandmarkSmoother(alpha=args.smoothing)
+    finger_debouncers = {}
 
     # Simple FPS tracking.
     prev_time = time.time()
@@ -194,11 +225,22 @@ def main():
 
             if results.multi_hand_landmarks:
                 handedness_list = results.multi_handedness or []
+                seen_labels = set()
+                hands_by_label = {}
                 for idx, hand_landmarks in enumerate(results.multi_hand_landmarks):
                     # Determine handedness label if available.
                     label = "Hand"
                     if idx < len(handedness_list):
                         label = handedness_list[idx].classification[0].label
+                    # Disambiguate if two hands land on the same label so they
+                    # don't overwrite each other's smoothing/debounce state.
+                    while label in hands_by_label:
+                        label = label + "'"
+                    seen_labels.add(label)
+                    hands_by_label[label] = hand_landmarks
+
+                    # Damp per-frame jitter before drawing/classifying.
+                    smoother.smooth(label, hand_landmarks.landmark)
 
                     # Draw the skeleton.
                     mp_draw.draw_landmarks(
@@ -214,16 +256,38 @@ def main():
                     cx, cy = int(tip.x * w), int(tip.y * h)
                     cv2.circle(frame, (cx, cy), 8, (0, 255, 255), cv2.FILLED)
 
-                    # Only trail the first hand's index finger to keep it clean.
-                    if idx == 0:
-                        trail.append((cx, cy))
-
-                    fingers = count_raised_fingers(hand_landmarks.landmark, label)
+                    raw_fingers = count_raised_fingers(hand_landmarks.landmark)
+                    debouncer = finger_debouncers.get(label)
+                    if debouncer is None:
+                        debouncer = Debouncer(frames=args.finger_debounce_frames,
+                                              initial=raw_fingers)
+                        finger_debouncers[label] = debouncer
+                    fingers = debouncer.update(raw_fingers)
                     cv2.putText(
                         frame, f"{label}: {fingers} fingers",
                         (cx - 30, cy - 20), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, (0, 255, 0), 2,
                     )
+
+                smoother.prune(seen_labels)
+                for stale_label in list(finger_debouncers):
+                    if stale_label not in seen_labels:
+                        del finger_debouncers[stale_label]
+
+                # Keep the trail glued to one physical hand (preferring
+                # Right) instead of raw detection order, which can swap
+                # between hands frame to frame and make the trail jump.
+                if trail_hand_label not in hands_by_label:
+                    preferred = "Right" if "Right" in hands_by_label else next(iter(hands_by_label))
+                    if preferred != trail_hand_label:
+                        trail.clear()
+                    trail_hand_label = preferred
+                trail_tip = hands_by_label[trail_hand_label].landmark[INDEX_FINGERTIP_ID]
+                trail.append((int(trail_tip.x * w), int(trail_tip.y * h)))
+            else:
+                smoother.prune(set())
+                finger_debouncers.clear()
+                trail_hand_label = None
 
             # Draw the motion trail with a fading thickness.
             for i in range(1, len(trail)):
