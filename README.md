@@ -27,18 +27,35 @@ that, expressions are measured relative to your own resting face.
 
 ## Requirements
 
-- Python 3.8–3.11 (MediaPipe wheels are available for these versions)
+- Python 3.8–3.12
 - A working webcam
 
 ## Setup
 
-```bash
-# (recommended) create a virtual environment
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+**Use a virtual environment.** This is strongly recommended: mediapipe's
+legacy API needs specific `protobuf`/`numpy` versions, and if you have a
+standalone TensorFlow installed globally, importing mediapipe pulls it in and
+the two fight over protobuf versions. A venv gives this project its own clean,
+isolated packages (with no TensorFlow) and avoids all of that.
 
+Windows (PowerShell):
+
+```powershell
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
+
+macOS / Linux:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Your prompt should now start with `(.venv)`. Run the programs from inside it.
 
 ## Run
 

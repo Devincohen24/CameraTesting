@@ -1,4 +1,6 @@
-opencv-python>=4.8
+# mediapipe declares opencv-contrib-python as its dependency; use it directly
+# so a clean install doesn't end up with two conflicting OpenCV packages.
+opencv-contrib-python>=4.8
 # Pinned: the legacy mp.solutions.hands API used by hand_tracker.py was
 # removed in newer 0.10.3x builds. 0.10.21 is a stable release that still
 # includes it and supports Python 3.8-3.12.
