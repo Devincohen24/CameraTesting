@@ -7,3 +7,5 @@ mediapipe==0.10.21
 # ("MessageFactory has no attribute GetPrototype" / "FieldDescriptor has
 # no attribute label"). Pin to the 4.25.x line it expects.
 protobuf==4.25.3
+# mediapipe 0.10.21 is built against the numpy 1.x ABI; numpy 2.x crashes it.
+numpy<2
