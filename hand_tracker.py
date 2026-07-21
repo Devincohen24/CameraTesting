@@ -91,6 +91,18 @@ def main():
     parser.add_argument("--debounce-frames", type=int, default=4,
                         help="With --midi: consecutive stable frames required before "
                              "accepting a root/quality change (default: 4).")
+    parser.add_argument("--inversion", action="store_true",
+                        help="With --midi: left-hand wrist rotation selects chord "
+                             "inversion (root/1st/2nd). Off by default.")
+    parser.add_argument("--extension", action="store_true",
+                        help="With --midi: left-hand thumb tuck/splay adds a 9th or 6th "
+                             "on top of the chord quality. Off by default.")
+    parser.add_argument("--splayed-extension", choices=["9th", "6th"], default="9th",
+                        help="With --midi --extension: which extension a splayed thumb "
+                             "adds (default: 9th).")
+    parser.add_argument("--velocity", action="store_true",
+                        help="With --midi: left/right wrist distance sets MIDI velocity "
+                             "on strike and a continuous volume CC while held. Off by default.")
     args = parser.parse_args()
 
     mp_hands = mp.solutions.hands
@@ -106,7 +118,14 @@ def main():
 
         midi_out = MidiOutput(port_name="HandChordMapper")
         chord_mapper = HandChordMapper(
-            MapperConfig(chromatic=args.chromatic, debounce_frames=args.debounce_frames),
+            MapperConfig(
+                chromatic=args.chromatic,
+                debounce_frames=args.debounce_frames,
+                inversion_enabled=args.inversion,
+                extension_enabled=args.extension,
+                splayed_extension=args.splayed_extension,
+                velocity_enabled=args.velocity,
+            ),
             midi_out=midi_out,
         )
 
@@ -156,9 +175,17 @@ def main():
             if chord_mapper is not None:
                 for event in chord_mapper.process_frame(landmarks_from_mediapipe(results)):
                     if event["type"] == "note_on":
+                        extras = []
+                        if args.inversion:
+                            extras.append(f"inv {event['inversion']}")
+                        if args.extension and event["extension"]:
+                            extras.append(f"+{event['extension']}")
+                        if args.velocity:
+                            extras.append(f"vel {event['velocity']}")
+                        extra_text = f" [{', '.join(extras)}]" if extras else ""
                         chord_status = (
                             f"STRUM: {event['quality']} (root pc {event['root_pc']}, "
-                            f"oct {event['octave']}) notes={event['notes']}"
+                            f"oct {event['octave']}) notes={event['notes']}{extra_text}"
                         )
                         chord_status_ttl = 45  # frames to keep the strum flash visible
                     elif event["type"] == "note_off":

@@ -48,12 +48,64 @@ def _normalize(vec):
     return (vec[0] / n, vec[1] / n)
 
 
+def _angle_deg(vec):
+    return math.degrees(math.atan2(vec[1], vec[0]))
+
+
+def _angle_between_deg(v1, v2):
+    """Unsigned angle between two 2D vectors, in [0, 180] degrees. Uses
+    atan2(cross, dot) rather than acos(dot/|v1||v2|) since it's numerically
+    stable for near-parallel/near-antiparallel vectors."""
+    cross = v1[0] * v2[1] - v1[1] * v2[0]
+    dot = v1[0] * v2[0] + v1[1] * v2[1]
+    return abs(math.degrees(math.atan2(cross, dot)))
+
+
 def palm_center(landmarks):
     """Average of the wrist and middle-finger MCP, as specified for the
     right-hand root-note mapping. Returns (x, y) in normalized coordinates."""
     wrist = _xy(landmarks[WRIST])
     mid_mcp = _xy(landmarks[MIDDLE_MCP])
     return ((wrist[0] + mid_mcp[0]) / 2.0, (wrist[1] + mid_mcp[1]) / 2.0)
+
+
+def wrist_rotation_angle_deg(landmarks):
+    """Rotation angle of the vector from wrist to middle-finger MCP, in the
+    image plane (the plane facing the camera). Returns degrees in
+    (-180, 180]: -90 for a hand held upright (fingers pointing "up" the
+    frame, the natural resting orientation), rotating positively clockwise
+    as the wrist rolls (since screen y grows downward).
+    Used to derive chord inversion from wrist rotation.
+    """
+    wrist = _xy(landmarks[WRIST])
+    mid_mcp = _xy(landmarks[MIDDLE_MCP])
+    return _angle_deg(_sub(mid_mcp, wrist))
+
+
+def thumb_splay_angle_deg(landmarks):
+    """Angle (0-180 degrees) between the thumb's own direction (mcp->tip)
+    and the wrist->index-mcp direction. This is a different measurement
+    from the thumb bit in classify_finger_shape() (which looks at distance
+    from the palm center) - a small angle means the thumb is tucked in
+    alongside the index finger; a large angle means it's splayed out to the
+    side, independent of whether the shape code's thumb bit reads curled or
+    extended. Used for the thumb-splay chord extension (9th/6th) toggle.
+    """
+    wrist = _xy(landmarks[WRIST])
+    index_mcp = _xy(landmarks[INDEX_MCP])
+    thumb_mcp = _xy(landmarks[THUMB_MCP])
+    thumb_tip = _xy(landmarks[THUMB_TIP])
+    thumb_vec = _sub(thumb_tip, thumb_mcp)
+    reference_vec = _sub(index_mcp, wrist)
+    return _angle_between_deg(thumb_vec, reference_vec)
+
+
+def wrist_distance(landmarks_a, landmarks_b):
+    """2D Euclidean distance between two hands' wrist landmarks, used for
+    the distance-based MIDI velocity/volume mapping."""
+    a = _xy(landmarks_a[WRIST])
+    b = _xy(landmarks_b[WRIST])
+    return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
 def _finger_extended(landmarks, mcp_id, pip_id, tip_id, palm_up, margin):

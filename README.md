@@ -44,21 +44,33 @@ Turns your two hands into a chord instrument, sending real MIDI messages
   shape stays the same; changing the shape (or the hand leaving the frame)
   releases it.
 
-All classifications are debounced (default: 4 consecutive stable frames) and
-zone boundaries use hysteresis, so jitter near a boundary doesn't cause
-flickery chord changes.
+Three more mappings exist but are **off by default** — turning any of them on
+changes what a held shape/position produces, so plain `--midi` keeps behaving
+exactly the same until you opt in:
 
-This first pass covers root note + quality + strum trigger. Wrist-rotation
-inversion, thumb-splay extensions (9th/6th), and distance-based
-velocity/volume are reserved for a later pass — see the `HandChordMapper`
-module docstring in `hand_chord_mapper.py` for details.
+- **`--inversion`** — left-hand wrist rotation selects the chord's inversion
+  (root position / 1st / 2nd): rotate your wrist like turning a doorknob.
+- **`--extension`** — tucking vs. splaying the left thumb (measured
+  independently of the finger shape used for quality) adds a 9th on top of
+  the current chord; use `--splayed-extension 6th` to add a 6th instead.
+- **`--velocity`** — the distance between your left and right wrists sets the
+  MIDI velocity when a chord strikes, and sends a continuous volume CC (7)
+  while it's held — bring your hands together/apart to swell the volume.
+
+All classifications are debounced (default: 4 consecutive stable frames) and
+zone boundaries use hysteresis (including a wrap-around-safe version for the
+circular wrist-rotation angle), so jitter near a boundary doesn't cause
+flickery changes.
 
 The modules involved: `chord_table.py` (pure data — scales, chord intervals,
-shape→quality lookup), `hand_geometry.py` (palm-relative finger-curl
-classification), `zone_utils.py` (debounce + hysteresis), `midi_output.py`
+shape→quality lookup, and inversion re-voicing), `hand_geometry.py`
+(palm-relative finger-curl classification, wrist-rotation angle, and
+thumb-splay angle), `zone_utils.py` (debounce + hysteresis, including a
+circular-domain quantizer and a binary threshold variant), `midi_output.py`
 (MIDI I/O via `mido`, falling back to console logging if no MIDI
 backend/device is available), and `hand_chord_mapper.py` (the `HandChordMapper`
-class tying it together).
+class tying it together — see its module docstring for two spec ambiguities
+and how they were resolved).
 
 **You won't hear anything by default** — this only *sends* MIDI events. To
 hear sound, point a software synth or DAW at the "HandChordMapper" virtual
@@ -122,6 +134,12 @@ Hand-to-MIDI chord mapper:
 python hand_tracker.py --midi
 python hand_tracker.py --midi --chromatic          # 12-zone chromatic root instead of diatonic
 python hand_tracker.py --midi --debounce-frames 6  # require more stable frames before a change
+
+# opt-in extras (all off by default):
+python hand_tracker.py --midi --inversion
+python hand_tracker.py --midi --extension --splayed-extension 6th
+python hand_tracker.py --midi --velocity
+python hand_tracker.py --midi --inversion --extension --velocity   # everything on
 ```
 
 ## Controls

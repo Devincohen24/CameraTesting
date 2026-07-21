@@ -92,6 +92,16 @@ def rotate_hand(landmarks, angle_deg, pivot=None):
     return rotated
 
 
+def with_thumb(landmarks, thumb_mcp, thumb_tip):
+    """Return a copy of `landmarks` with just the thumb mcp/tip overridden -
+    used to test thumb-splay angle independent of the shape-code thumb bit
+    (which is driven by distance from the palm center, not this angle)."""
+    out = list(landmarks)
+    out[2] = LM(*thumb_mcp)
+    out[4] = LM(*thumb_tip)
+    return out
+
+
 def translate_hand(landmarks, dx, dy):
     """Rigidly shift a full landmark list, e.g. to simulate a strum motion."""
     return [LM(lm.x + dx, lm.y + dy, lm.z) for lm in landmarks]

@@ -81,3 +81,20 @@ def build_chord(root_pc, quality, octave=4, extension=None):
     base_note = (octave + 1) * 12 + (root_pc % 12)
     intervals = CHORD_INTERVALS[quality] + EXTENSION_INTERVALS[extension]
     return [base_note + interval for interval in intervals]
+
+
+def apply_inversion(notes, inversion):
+    """Re-voice a chord's note array for the given inversion.
+
+    inversion=0: root position (unchanged).
+    inversion=1: first inversion - the lowest note moves up an octave.
+    inversion=2: second inversion - the two lowest notes move up an octave.
+    ...and so on; `inversion` is clamped to len(notes) - 1 so it never
+    rotates a full cycle back to root position.
+    """
+    result = list(notes)
+    steps = max(0, min(inversion, len(result) - 1))
+    for _ in range(steps):
+        lowest = result.pop(0)
+        result.append(lowest + 12)
+    return result

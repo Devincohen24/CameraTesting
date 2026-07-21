@@ -1,6 +1,11 @@
 import pytest
 
-from chord_table import SHAPE_TO_QUALITY, build_chord, scale_degree_to_pitch_class
+from chord_table import (
+    SHAPE_TO_QUALITY,
+    apply_inversion,
+    build_chord,
+    scale_degree_to_pitch_class,
+)
 
 
 @pytest.mark.parametrize("shape,quality", [
@@ -63,3 +68,37 @@ def test_scale_degree_chromatic_is_identity():
 def test_scale_degree_root_shift():
     # Root shifted to G (pc=7): the first diatonic zone is G itself.
     assert scale_degree_to_pitch_class(0, chromatic=False, scale_root_pc=7) == 7
+
+
+def test_apply_inversion_root_position_is_unchanged():
+    triad = build_chord(root_pc=0, quality="major", octave=4)
+    assert apply_inversion(triad, 0) == triad
+
+
+def test_apply_inversion_first_moves_lowest_note_up_an_octave():
+    triad = build_chord(root_pc=0, quality="major", octave=4)  # [60, 64, 67]
+    assert apply_inversion(triad, 1) == [64, 67, 72]
+
+
+def test_apply_inversion_second_moves_two_lowest_notes_up():
+    triad = build_chord(root_pc=0, quality="major", octave=4)  # [60, 64, 67]
+    assert apply_inversion(triad, 2) == [67, 72, 76]
+
+
+def test_apply_inversion_on_a_four_note_chord():
+    dom7 = build_chord(root_pc=7, quality="dominant7", octave=3)  # [55, 59, 62, 65]
+    assert apply_inversion(dom7, 1) == [59, 62, 65, 67]
+
+
+def test_apply_inversion_clamps_beyond_chord_size():
+    triad = build_chord(root_pc=0, quality="major", octave=4)
+    # A triad only has 3 possible inversions (0, 1, 2) - anything higher
+    # clamps to the last one rather than wrapping back to root position.
+    assert apply_inversion(triad, 5) == apply_inversion(triad, 2)
+
+
+def test_apply_inversion_does_not_mutate_the_input():
+    triad = build_chord(root_pc=0, quality="major", octave=4)
+    original = list(triad)
+    apply_inversion(triad, 1)
+    assert triad == original

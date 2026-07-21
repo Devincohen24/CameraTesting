@@ -1,5 +1,5 @@
 from hand_chord_mapper import HandChordMapper, MapperConfig
-from helpers import FakeMidi, build_hand, flat_hand_at, translate_hand
+from helpers import FakeMidi, build_hand, flat_hand_at, rotate_hand, translate_hand, with_thumb
 
 # Right hand held in root-zone 0 / middle octave band for the whole test
 # suite -> root pitch class C (0), octave 4 with the default 3-band config.
@@ -38,6 +38,9 @@ def test_root_quality_and_strum_trigger_end_to_end():
     assert events3[0] == {
         "type": "note_on", "notes": [60, 63, 67], "root_pc": 0,
         "quality": "minor", "octave": 4,
+        # inversion/extension/velocity all default off/unused - see the new
+        # opt-in tests below for those enabled.
+        "inversion": 0, "extension": None, "velocity": 100,
     }
     assert midi.events == [("on", 60, 100), ("on", 63, 100), ("on", 67, 100)]
 
@@ -125,3 +128,186 @@ def test_no_note_on_before_root_zone_has_debounced():
     events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.01)
     assert len(events) == 1
     assert events[0]["type"] == "note_on"
+
+
+# -- Opt-in features: inversion, extension, velocity/CC ------------------------------
+# All default to disabled (see MapperConfig); these tests explicitly enable
+# each one and confirm it changes exactly what it should, nothing else.
+
+
+def test_inversion_disabled_by_default_is_root_position():
+    mapper, midi = make_mapper()
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    rotated = rotate_hand(fist, 90)  # would be "first inversion" if enabled
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(rotated, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+    assert events[0]["inversion"] == 0
+    assert events[0]["notes"] == [60, 63, 67]
+
+
+def test_inversion_enabled_reorders_notes_for_first_inversion():
+    mapper, midi = make_mapper(inversion_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    # Rotating the whole hand 90 degrees moves the wrist-rotation angle from
+    # -90 (upright, root position) to ~0 (first-inversion zone), without
+    # changing the recognized finger shape (rotation-invariant - see
+    # test_hand_geometry.py::test_classification_is_rotation_invariant).
+    rotated = rotate_hand(fist, 90)
+
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(rotated, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+
+    assert len(events) == 1
+    assert events[0]["quality"] == "minor"  # shape reading is unaffected by rotation
+    assert events[0]["inversion"] == 1
+    assert events[0]["notes"] == [63, 67, 72]  # [60,63,67] rotated to 1st inversion
+
+
+def test_inversion_enabled_second_inversion():
+    mapper, midi = make_mapper(inversion_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    rotated = rotate_hand(fist, 210)  # wrist angle ~120 deg -> second-inversion zone
+
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": rotated, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(rotated, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+
+    assert events[0]["inversion"] == 2
+    assert events[0]["notes"] == [67, 72, 75]
+
+
+def test_extension_disabled_by_default_adds_nothing():
+    mapper, midi = make_mapper()
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    splayed = with_thumb(fist, thumb_mcp=(0.40, 0.70), thumb_tip=(0.63, 0.62))
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(splayed, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+    assert events[0]["extension"] is None
+    assert events[0]["notes"] == [60, 63, 67]
+
+
+def test_extension_enabled_adds_ninth_when_thumb_splayed():
+    mapper, midi = make_mapper(extension_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    # Thumb pointing perpendicular to the wrist->index-mcp reference vector -
+    # a wide splay angle (~90 deg) - while the shape-code thumb bit still
+    # reads curled, so the base quality stays "minor".
+    splayed = with_thumb(fist, thumb_mcp=(0.40, 0.70), thumb_tip=(0.63, 0.62))
+
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(splayed, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+
+    assert len(events) == 1
+    assert events[0]["quality"] == "minor"
+    assert events[0]["extension"] == "9th"
+    assert events[0]["notes"] == [60, 63, 67, 74]  # minor triad + a 9th (root + 14)
+
+
+def test_extension_enabled_stays_none_when_thumb_tucked():
+    mapper, midi = make_mapper(extension_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    # Thumb pointing toward the index-mcp reference direction (~0 deg) -
+    # tucked, while the shape-code thumb bit still reads curled ("minor").
+    tucked = with_thumb(fist, thumb_mcp=(0.34, 0.68), thumb_tip=(0.3236, 0.6328))
+
+    mapper.process_frame({"Left": tucked, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": tucked, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(tucked, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+
+    assert events[0]["quality"] == "minor"
+    assert events[0]["extension"] is None
+    assert events[0]["notes"] == [60, 63, 67]
+
+
+def test_splayed_extension_is_configurable_to_sixth():
+    mapper, midi = make_mapper(extension_enabled=True, splayed_extension="6th")
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    splayed = with_thumb(fist, thumb_mcp=(0.40, 0.70), thumb_tip=(0.63, 0.62))
+
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": splayed, "Right": RIGHT_HAND}, timestamp=0.1)
+    strummed = translate_hand(splayed, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": RIGHT_HAND}, timestamp=0.11)
+
+    assert events[0]["extension"] == "6th"
+    assert events[0]["notes"] == [60, 63, 67, 69]  # minor triad + a 6th (root + 9)
+
+
+def test_velocity_disabled_by_default_uses_fixed_velocity():
+    mapper, midi = make_mapper()
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    close_right = flat_hand_at(0.05, 0.5)
+    mapper.process_frame({"Left": fist, "Right": close_right}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": close_right}, timestamp=0.1)
+    strummed = translate_hand(fist, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": close_right}, timestamp=0.11)
+    assert events[0]["velocity"] == 100  # default_velocity, distance ignored
+
+
+def test_velocity_enabled_scales_with_wrist_distance_minimum():
+    mapper, midi = make_mapper(velocity_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    # The strum translates the left wrist from (0.50, 0.85) to (1.00, 0.85);
+    # this right hand sits close to that post-strum position.
+    right = flat_hand_at(0.95, 0.85)  # wrist distance ~0.05 -> clamps to range minimum
+
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.1)
+    strummed = translate_hand(fist, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.11)
+    assert events[0]["velocity"] == 40  # velocity_midi_range minimum
+
+
+def test_velocity_enabled_scales_with_wrist_distance_maximum():
+    mapper, midi = make_mapper(velocity_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    right = flat_hand_at(0.05, 0.85)  # wrist distance ~0.95 from the post-strum position -> clamps to range maximum
+
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.1)
+    strummed = translate_hand(fist, dx=STRUM_DX, dy=0.0)
+    events = mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.11)
+    assert events[0]["velocity"] == 120  # velocity_midi_range maximum
+
+
+def test_volume_cc_sent_continuously_while_chord_is_held_when_enabled():
+    mapper, midi = make_mapper(velocity_enabled=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    right = flat_hand_at(0.95, 0.85)  # close to the post-strum left wrist position -> low CC value
+
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.1)
+    strummed = translate_hand(fist, dx=STRUM_DX, dy=0.0)
+    mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.11)
+    midi.events.clear()
+
+    # No motion, same shape - chord keeps sounding, and a CC message should
+    # be sent every frame the chord is held (not just on strike).
+    events = mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.20)
+    assert len(events) == 1
+    assert events[0]["type"] == "control_change"
+    assert events[0]["control"] == 7  # default volume_cc_number
+    assert events[0]["value"] == 0    # distance at range minimum -> CC 0
+    assert midi.events == [("cc", 7, 0)]
+
+
+def test_no_volume_cc_when_velocity_disabled():
+    mapper, midi = make_mapper()
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    right = flat_hand_at(0.55, 0.85)
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": right}, timestamp=0.1)
+    strummed = translate_hand(fist, dx=STRUM_DX, dy=0.0)
+    mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.11)
+    events = mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.20)
+    assert events == []

@@ -5,40 +5,59 @@ HandChordMapper: turns one frame of two-hand landmark state (matching the
 MediaPipe Hands output already used in hand_tracker.py) into MIDI chord
 events - the layer between hand tracking and MIDI output.
 
-Pass-1 scope (current): this first pass implements only what's needed for
-root note + chord quality + strum trigger to work end-to-end:
+This module implements the full mapping spec:
 
   - Right hand horizontal position -> root pitch class (diatonic or
     chromatic), vertical position -> octave band.
   - Left hand finger shape -> chord quality (chord_table.SHAPE_TO_QUALITY).
+  - Left hand wrist rotation -> chord inversion (root/1st/2nd).
+  - Left hand thumb tuck/splay -> adds a 9th or 6th on top of the quality.
   - A fast palm-motion spike on either hand -> note-on "strum" trigger.
   - Chord sustains while the left-hand shape persists; it releases (note-off)
     when that shape changes or the left hand leaves the frame.
+  - Left/right wrist distance -> MIDI velocity on strike, and a continuous
+    volume CC while the chord is held.
 
-Deferred to a later pass (config fields already reserved for them):
-  - Left-hand wrist rotation -> chord inversion.
-  - Left-hand thumb tuck/splay -> 9th/6th extension.
-  - Left/right wrist distance -> velocity / volume CC.
+Inversion, extension, and velocity are gated behind
+`inversion_enabled` / `extension_enabled` / `velocity_enabled` in
+MapperConfig, all **off by default**. This isn't just caution: turning any of
+them on changes what a "held shape" or "held position" produces, so a
+pass-1 setup (root + quality + trigger only, already validated end-to-end)
+keeps behaving exactly as before unless a later pass explicitly opts in.
 
-Interpreting the spec's sustain/release rule: "chord stays held as long as
-the left-hand shape persists ... fully open hand (or hand leaving frame)
-sends note-off" while *also* mapping the open palm shape to a "major" chord
-in the lookup table. Those two statements are reconciled here as: releasing
-happens whenever the *stable* shape changes to anything different from the
-shape that was active when the chord was struck (which naturally covers
-"hand opens" and "hand leaves frame" as specific cases), while the lookup
-table still determines what quality an open palm produces on its *next*
-strum. A shape change never auto-retriggers a new chord by itself - per the
-spec, note-on only ever fires on a strum (motion spike).
+Two spec ambiguities, resolved here and worth knowing about:
+
+1. Sustain/release: "chord stays held as long as the left-hand shape
+   persists ... fully open hand (or hand leaving frame) sends note-off"
+   while *also* mapping the open palm shape to a "major" chord in the
+   lookup table. Reconciled as: releasing happens whenever the *stable*
+   shape changes to anything different from the shape that struck the
+   chord (which naturally covers "hand opens" and "hand leaves frame" as
+   specific cases), while the lookup table still determines what quality an
+   open palm produces on its *next* strum. A shape change never
+   auto-retriggers a new chord by itself - per the spec, note-on only ever
+   fires on a strum (motion spike).
+
+2. Extension: "thumb tucked vs. splayed ... toggles adding a 9th or 6th" -
+   which of the two is added isn't specified by a rule, so it's a config
+   choice (`MapperConfig.splayed_extension`, default "9th") rather than
+   something inferred per-chord.
 """
 
 import math
 import time
 from dataclasses import dataclass, field
 
-from chord_table import SHAPE_TO_QUALITY, build_chord, scale_degree_to_pitch_class
-from hand_geometry import WRIST, classify_finger_shape, palm_center
-from zone_utils import Debouncer, HysteresisQuantizer
+from chord_table import SHAPE_TO_QUALITY, apply_inversion, build_chord, scale_degree_to_pitch_class
+from hand_geometry import (
+    WRIST,
+    classify_finger_shape,
+    palm_center,
+    thumb_splay_angle_deg,
+    wrist_distance,
+    wrist_rotation_angle_deg,
+)
+from zone_utils import Debouncer, HysteresisQuantizer, ThresholdHysteresis
 
 HAND_LEFT = "Left"
 HAND_RIGHT = "Right"
@@ -52,7 +71,8 @@ class MapperConfig:
     num_octave_bands: int = 3        # vertical bands for octave shift
     base_octave: int = 4             # octave assigned to the middle band
 
-    # Debounce / hysteresis (shared by root zone, octave band, and shape).
+    # Debounce / hysteresis (shared by root zone, octave band, shape, and
+    # the inversion/extension gestures below).
     debounce_frames: int = 4
     zone_hysteresis_margin: float = 0.03
 
@@ -61,13 +81,23 @@ class MapperConfig:
     trigger_refractory_seconds: float = 0.2
 
     # MIDI.
-    default_velocity: int = 100      # fixed for pass 1; distance-based velocity is deferred
+    default_velocity: int = 100      # used when velocity_enabled is False (or a wrist is missing)
     midi_channel: int = 0
 
-    # Reserved for later passes - not used yet.
-    velocity_distance_range: tuple = field(default_factory=lambda: (0.1, 0.6))
+    # Inversion (left-hand wrist rotation) - off by default, see module docstring.
     inversion_enabled: bool = False
+
+    # Extension (left-hand thumb tuck/splay) - off by default, see module docstring.
     extension_enabled: bool = False
+    splayed_extension: str = "9th"          # which EXTENSION_INTERVALS key a splayed thumb adds
+    thumb_splay_threshold_deg: float = 45.0  # angle beyond which the thumb reads as "splayed"
+    thumb_splay_hysteresis_deg: float = 8.0
+
+    # Velocity / volume (left/right wrist distance) - off by default, see module docstring.
+    velocity_enabled: bool = False
+    velocity_distance_range: tuple = field(default_factory=lambda: (0.1, 0.6))  # normalized dist -> ramp
+    velocity_midi_range: tuple = (40, 120)   # note-on velocity output range
+    volume_cc_number: int = 7                # standard MIDI "channel volume" CC
 
 
 class HandChordMapper:
@@ -96,6 +126,17 @@ class HandChordMapper:
         self._octave_band_debounce = Debouncer(self.config.debounce_frames)
         self._shape_debounce = Debouncer(self.config.debounce_frames)
 
+        # Inversion: 3 zones (root/1st/2nd) over the circular wrist-rotation
+        # angle. Extension: a binary tucked/splayed thumb-angle threshold.
+        # Both are only *applied* when their config flag is set (see
+        # _update_inversion/_update_extension), but are cheap to keep around
+        # unconditionally.
+        self._inversion_zone_q = HysteresisQuantizer(3, margin=self.config.zone_hysteresis_margin, circular=True)
+        self._inversion_debounce = Debouncer(self.config.debounce_frames)
+        self._splay_hysteresis = ThresholdHysteresis(
+            self.config.thumb_splay_threshold_deg, margin=self.config.thumb_splay_hysteresis_deg)
+        self._splay_debounce = Debouncer(self.config.debounce_frames)
+
         self._current_quality = None    # last recognized quality; holds across unrecognized shapes
         self._sounding_notes = []       # MIDI notes currently held
         self._sounding_shape = None     # debounced left-hand shape active when the chord was struck
@@ -121,11 +162,16 @@ class HandChordMapper:
 
         root_pc, octave = self._update_root_and_octave(right)
         stable_shape = self._update_quality(left)
+        inversion = self._update_inversion(left)
+        extension = self._update_extension(left)
 
         events.extend(self._maybe_release(left, stable_shape))
 
         if self._detect_strum(left, right, ts) and root_pc is not None and self._current_quality is not None:
-            events.extend(self._strike_chord(root_pc, octave, stable_shape))
+            velocity = self._compute_velocity(left, right)
+            events.extend(self._strike_chord(root_pc, octave, stable_shape, inversion, extension, velocity))
+
+        events.extend(self._maybe_send_volume_cc(left, right))
 
         return events
 
@@ -211,15 +257,18 @@ class HandChordMapper:
                 self._last_trigger_time[label] = ts
         return triggered
 
-    def _strike_chord(self, root_pc, octave, stable_shape):
+    def _strike_chord(self, root_pc, octave, stable_shape, inversion, extension, velocity):
         events = []
         if self._sounding_notes:
             events.extend(self._release_all())
 
-        notes = build_chord(root_pc, self._current_quality, octave=octave)
+        notes = build_chord(root_pc, self._current_quality, octave=octave, extension=extension)
+        if self.config.inversion_enabled:
+            notes = apply_inversion(notes, inversion)
+
         for note in notes:
             if self.midi_out is not None:
-                self.midi_out.note_on(note, velocity=self.config.default_velocity)
+                self.midi_out.note_on(note, velocity=velocity)
         self._sounding_notes = notes
         self._sounding_shape = stable_shape
 
@@ -229,8 +278,63 @@ class HandChordMapper:
             "root_pc": root_pc,
             "quality": self._current_quality,
             "octave": octave,
+            "inversion": inversion if self.config.inversion_enabled else 0,
+            "extension": extension,
+            "velocity": velocity,
         })
         return events
+
+    # -- inversion (left hand wrist rotation) ------------------------------------------
+
+    def _update_inversion(self, left):
+        """Returns the current stable inversion (0/1/2). Always 0 unless
+        inversion_enabled and the left hand is present and has debounced."""
+        if not self.config.inversion_enabled or not left:
+            return 0
+        angle = wrist_rotation_angle_deg(left)
+        # Normalize (-180, 180] degrees to a circular [0, 1) domain.
+        norm = ((angle + 180) % 360) / 360.0
+        zone = self._inversion_debounce.update(self._inversion_zone_q.update(norm))
+        return zone if zone is not None else 0
+
+    # -- extension (left hand thumb tuck/splay) ----------------------------------------
+
+    def _update_extension(self, left):
+        """Returns the extension key to add (or None). Always None unless
+        extension_enabled and the left hand is present and has debounced."""
+        if not self.config.extension_enabled or not left:
+            return None
+        angle = thumb_splay_angle_deg(left)
+        splayed_raw = self._splay_hysteresis.update(angle)
+        stable_splayed = self._splay_debounce.update(splayed_raw)
+        return self.config.splayed_extension if stable_splayed else None
+
+    # -- velocity / volume (left/right wrist distance) ---------------------------------
+
+    def _distance_ramp(self, left, right):
+        """0.0-1.0 position of the current wrist distance within
+        velocity_distance_range, clamped at both ends."""
+        dist = wrist_distance(left, right)
+        lo, hi = self.config.velocity_distance_range
+        if hi <= lo:
+            return 0.0
+        return min(max((dist - lo) / (hi - lo), 0.0), 1.0)
+
+    def _compute_velocity(self, left, right):
+        if not self.config.velocity_enabled or not left or not right:
+            return self.config.default_velocity
+        t = self._distance_ramp(left, right)
+        vlo, vhi = self.config.velocity_midi_range
+        return int(round(vlo + t * (vhi - vlo)))
+
+    def _maybe_send_volume_cc(self, left, right):
+        if not self.config.velocity_enabled or not self._sounding_notes or not left or not right:
+            return []
+        t = self._distance_ramp(left, right)
+        cc_value = int(round(t * 127))
+        if self.midi_out is not None:
+            self.midi_out.control_change(self.config.volume_cc_number, cc_value)
+        return [{"type": "control_change", "control": self.config.volume_cc_number, "value": cc_value}]
 
     def close(self):
         """Release any currently sounding notes (call on shutdown)."""
