@@ -3,3 +3,7 @@ opencv-python>=4.8
 # removed in newer 0.10.3x builds. 0.10.21 is a stable release that still
 # includes it and supports Python 3.8-3.12.
 mediapipe==0.10.21
+# mediapipe's legacy solutions API breaks with protobuf 5.x
+# ("MessageFactory has no attribute GetPrototype" / "FieldDescriptor has
+# no attribute label"). Pin to the 4.25.x line it expects.
+protobuf==4.25.3
