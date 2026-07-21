@@ -11,3 +11,9 @@ mediapipe==0.10.21
 protobuf==4.25.3
 # mediapipe 0.10.21 is built against the numpy 1.x ABI; numpy 2.x crashes it.
 numpy<2
+
+# Only needed for hand_tracker.py --midi (the hand-to-chord MIDI mapper).
+# mido sends MIDI messages; python-rtmidi is its backend for opening a
+# virtual/real MIDI output port.
+mido>=1.3
+python-rtmidi>=1.5

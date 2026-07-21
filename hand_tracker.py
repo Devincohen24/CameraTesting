@@ -18,6 +18,15 @@ Run:
   python hand_tracker.py                 # default camera (index 0)
   python hand_tracker.py --camera 1      # pick a different camera
   python hand_tracker.py --max-hands 1   # track a single hand
+
+Optional: hand-to-MIDI chord mapper (see hand_chord_mapper.py)
+  python hand_tracker.py --midi                    # right hand = root note,
+                                                     # left hand shape = chord
+                                                     # quality, fast motion = strum
+  python hand_tracker.py --midi --chromatic         # 12-zone chromatic root instead of
+                                                     # the default 7-zone diatonic scale
+  python hand_tracker.py --midi --debounce-frames 6 # require more stable frames
+                                                     # before accepting a change
 """
 
 import argparse
@@ -73,11 +82,33 @@ def main():
                         help="Minimum tracking confidence (default: 0.5).")
     parser.add_argument("--trail-length", type=int, default=48,
                         help="How many points of motion trail to keep (default: 48).")
+    parser.add_argument("--midi", action="store_true",
+                        help="Enable the hand-to-chord MIDI mapper (right hand = root "
+                             "note, left hand shape = chord quality, fast motion = strum).")
+    parser.add_argument("--chromatic", action="store_true",
+                        help="With --midi: use 12 chromatic root-note zones instead of "
+                             "the default 7-zone diatonic scale.")
+    parser.add_argument("--debounce-frames", type=int, default=4,
+                        help="With --midi: consecutive stable frames required before "
+                             "accepting a root/quality change (default: 4).")
     args = parser.parse_args()
 
     mp_hands = mp.solutions.hands
     mp_draw = mp.solutions.drawing_utils
     mp_styles = mp.solutions.drawing_styles
+
+    chord_mapper = None
+    midi_out = None
+    if args.midi:
+        # Imported lazily so plain hand tracking never requires mido/rtmidi.
+        from hand_chord_mapper import HandChordMapper, MapperConfig, landmarks_from_mediapipe
+        from midi_output import MidiOutput
+
+        midi_out = MidiOutput(port_name="HandChordMapper")
+        chord_mapper = HandChordMapper(
+            MapperConfig(chromatic=args.chromatic, debounce_frames=args.debounce_frames),
+            midi_out=midi_out,
+        )
 
     cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
@@ -92,6 +123,12 @@ def main():
     # Simple FPS tracking.
     prev_time = time.time()
     fps = 0.0
+
+    # Transient on-screen status for the chord mapper (--midi), e.g. the last
+    # strum's chord or a release; chord_status_ttl counts down frames until it
+    # clears itself.
+    chord_status = ""
+    chord_status_ttl = 0
 
     with mp_hands.Hands(
         model_complexity=1,
@@ -115,6 +152,18 @@ def main():
             rgb.flags.writeable = False
             results = hands.process(rgb)
             rgb.flags.writeable = True
+
+            if chord_mapper is not None:
+                for event in chord_mapper.process_frame(landmarks_from_mediapipe(results)):
+                    if event["type"] == "note_on":
+                        chord_status = (
+                            f"STRUM: {event['quality']} (root pc {event['root_pc']}, "
+                            f"oct {event['octave']}) notes={event['notes']}"
+                        )
+                        chord_status_ttl = 45  # frames to keep the strum flash visible
+                    elif event["type"] == "note_off":
+                        chord_status = f"released: {event['notes']}"
+                        chord_status_ttl = 20
 
             if results.multi_hand_landmarks:
                 handedness_list = results.multi_handedness or []
@@ -166,10 +215,20 @@ def main():
                 frame, f"FPS: {fps:4.1f}", (10, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2,
             )
+            help_text = "q/ESC: quit   c: clear trail"
+            if chord_mapper is not None:
+                help_text += "   (--midi active: right hand=root, left hand shape=chord)"
             cv2.putText(
-                frame, "q/ESC: quit   c: clear trail", (10, h - 15),
+                frame, help_text, (10, h - 15),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1,
             )
+
+            if chord_status_ttl > 0:
+                cv2.putText(
+                    frame, chord_status, (10, h - 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2,
+                )
+                chord_status_ttl -= 1
 
             cv2.imshow("Hand Tracking", frame)
             key = cv2.waitKey(1) & 0xFF
@@ -177,6 +236,10 @@ def main():
                 break
             if key == ord("c"):
                 trail.clear()
+
+    if chord_mapper is not None:
+        chord_mapper.close()   # release any still-sounding notes
+        midi_out.close()
 
     cap.release()
     cv2.destroyAllWindows()
