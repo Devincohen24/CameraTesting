@@ -18,6 +18,14 @@ This module implements the full mapping spec:
   - Left/right wrist distance -> MIDI velocity on strike, and a continuous
     volume CC while the chord is held.
 
+`continuous_mode` (off by default) replaces the strum-to-trigger /
+shape-change-to-release model above with a continuously sounding chord: as
+soon as both hands are present with a recognized shape, the chord starts
+and keeps sounding, re-striking only when the resolved chord (root pitch
+class, octave, quality, inversion, extension) actually changes - so moving
+your hands is heard as the sound morphing live, with no strum needed to
+start it and nothing to release it short of a hand leaving the frame.
+
 Inversion, extension, and velocity are gated behind
 `inversion_enabled` / `extension_enabled` / `velocity_enabled` in
 MapperConfig, all **off by default**. This isn't just caution: turning any of
@@ -80,6 +88,11 @@ class MapperConfig:
     motion_trigger_threshold: float = 1.5   # normalized-units/sec palm speed
     trigger_refractory_seconds: float = 0.2
 
+    # Continuous mode: replaces the strum trigger / shape-change release with
+    # a continuously sounding chord that re-strikes only when the resolved
+    # chord changes. Off by default - see module docstring.
+    continuous_mode: bool = False
+
     # MIDI.
     default_velocity: int = 100      # used when velocity_enabled is False (or a wrist is missing)
     midi_channel: int = 0
@@ -140,6 +153,7 @@ class HandChordMapper:
         self._current_quality = None    # last recognized quality; holds across unrecognized shapes
         self._sounding_notes = []       # MIDI notes currently held
         self._sounding_shape = None     # debounced left-hand shape active when the chord was struck
+        self._sounding_signature = None  # (root_pc, octave, quality, inversion, extension) - continuous_mode
 
         self._prev_palm = {}            # hand label -> (x, y, z, timestamp)
         self._last_trigger_time = {}    # hand label -> timestamp of last accepted strum
@@ -165,11 +179,15 @@ class HandChordMapper:
         inversion = self._update_inversion(left)
         extension = self._update_extension(left)
 
-        events.extend(self._maybe_release(left, stable_shape))
+        if self.config.continuous_mode:
+            events.extend(self._continuous_step(
+                left, right, root_pc, octave, stable_shape, inversion, extension))
+        else:
+            events.extend(self._maybe_release(left, stable_shape))
 
-        if self._detect_strum(left, right, ts) and root_pc is not None and self._current_quality is not None:
-            velocity = self._compute_velocity(left, right)
-            events.extend(self._strike_chord(root_pc, octave, stable_shape, inversion, extension, velocity))
+            if self._detect_strum(left, right, ts) and root_pc is not None and self._current_quality is not None:
+                velocity = self._compute_velocity(left, right)
+                events.extend(self._strike_chord(root_pc, octave, stable_shape, inversion, extension, velocity))
 
         events.extend(self._maybe_send_volume_cc(left, right))
 
@@ -230,7 +248,29 @@ class HandChordMapper:
                 self.midi_out.note_off(note)
         self._sounding_notes = []
         self._sounding_shape = None
+        self._sounding_signature = None
         return [{"type": "note_off", "notes": notes}]
+
+    # -- continuous mode (replaces strum trigger / shape-change release) --------------
+
+    def _continuous_step(self, left, right, root_pc, octave, stable_shape, inversion, extension):
+        """Keep a chord sounding continuously: strike as soon as both hands
+        resolve to a full chord, re-strike only when the resolved chord
+        (root/octave/quality/inversion/extension) actually changes, and
+        release only once a hand needed to resolve it is missing."""
+        should_sound = (
+            left is not None and right is not None
+            and root_pc is not None and self._current_quality is not None
+        )
+        if not should_sound:
+            return self._release_all() if self._sounding_notes else []
+
+        signature = (root_pc, octave, self._current_quality, inversion, extension)
+        if self._sounding_notes and signature == self._sounding_signature:
+            return []  # already sounding the current chord - nothing changed
+
+        velocity = self._compute_velocity(left, right)
+        return self._strike_chord(root_pc, octave, stable_shape, inversion, extension, velocity)
 
     # -- strum trigger (motion spike) --------------------------------------------------
 
@@ -271,6 +311,7 @@ class HandChordMapper:
                 self.midi_out.note_on(note, velocity=velocity)
         self._sounding_notes = notes
         self._sounding_shape = stable_shape
+        self._sounding_signature = (root_pc, octave, self._current_quality, inversion, extension)
 
         events.append({
             "type": "note_on",

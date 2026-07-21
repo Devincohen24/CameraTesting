@@ -311,3 +311,105 @@ def test_no_volume_cc_when_velocity_disabled():
     mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.11)
     events = mapper.process_frame({"Left": strummed, "Right": right}, timestamp=0.20)
     assert events == []
+
+
+# -- Continuous mode: no strum needed to start, no release on shape change ------------
+
+
+def test_continuous_mode_sounds_as_soon_as_both_hands_resolve_no_strum_needed():
+    mapper, midi = make_mapper(continuous_mode=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+
+    events1 = mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.0)
+    assert events1 == []  # shape not yet debounced (debounce_frames=2)
+
+    # Second steady frame stabilizes the shape - the chord should start
+    # sounding immediately, with no strum/motion spike at all.
+    events2 = mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.1)
+    assert len(events2) == 1
+    assert events2[0]["type"] == "note_on"
+    assert events2[0]["notes"] == [60, 63, 67]
+    assert midi.events == [("on", 60, 100), ("on", 63, 100), ("on", 67, 100)]
+
+
+def test_continuous_mode_holds_steady_chord_without_retriggering():
+    mapper, midi = make_mapper(continuous_mode=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.1)
+    midi.events.clear()
+
+    # Same hand pose again - already sounding the current chord, so nothing
+    # should re-fire (no repeated note_on spam every frame).
+    events = mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.2)
+    assert events == []
+    assert midi.events == []
+
+
+def test_continuous_mode_retriggers_when_the_shape_changes_no_debounce_gap_needed():
+    mapper, midi = make_mapper(continuous_mode=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.1)
+    midi.events.clear()
+
+    open_hand = build_hand(thumb=1, index=1, middle=1, ring=1, pinky=1)
+    mapper.process_frame({"Left": open_hand, "Right": RIGHT_HAND}, timestamp=0.2)
+    events = mapper.process_frame({"Left": open_hand, "Right": RIGHT_HAND}, timestamp=0.3)
+
+    # Old chord released, new "major" chord struck immediately (as a single
+    # process_frame() call) - no strum, and the sound never goes silent in
+    # between since the release and the new strike happen back to back.
+    assert len(events) == 2
+    assert events[0]["type"] == "note_off"
+    assert events[1]["type"] == "note_on"
+    assert events[1]["quality"] == "major"
+    assert events[1]["notes"] == [60, 64, 67]
+    assert midi.events == [
+        ("off", 60), ("off", 63), ("off", 67),
+        ("on", 60, 100), ("on", 64, 100), ("on", 67, 100),
+    ]
+
+
+def test_continuous_mode_retriggers_when_root_moves_to_a_new_zone():
+    mapper, midi = make_mapper(continuous_mode=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.1)
+    midi.events.clear()
+
+    # Move the right hand horizontally into a different root zone; shape
+    # stays a fist, so only the root should change.
+    moved_right = flat_hand_at(0.9, 0.5)
+    mapper.process_frame({"Left": fist, "Right": moved_right}, timestamp=0.2)
+    events = mapper.process_frame({"Left": fist, "Right": moved_right}, timestamp=0.3)
+
+    assert len(events) == 2
+    assert events[0]["type"] == "note_off"
+    assert events[1]["type"] == "note_on"
+    assert events[1]["quality"] == "minor"
+    assert events[1]["root_pc"] != 0
+    assert midi.events[-3][0] == "on"
+
+
+def test_continuous_mode_releases_when_left_hand_leaves_frame():
+    mapper, midi = make_mapper(continuous_mode=True)
+    fist = build_hand(thumb=0, index=0, middle=0, ring=0, pinky=0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.0)
+    mapper.process_frame({"Left": fist, "Right": RIGHT_HAND}, timestamp=0.1)
+    midi.events.clear()
+
+    events = mapper.process_frame({"Left": None, "Right": RIGHT_HAND}, timestamp=0.2)
+    assert len(events) == 1
+    assert events[0]["type"] == "note_off"
+    assert midi.events == [("off", 60), ("off", 63), ("off", 67)]
+
+
+def test_continuous_mode_no_sound_without_a_recognized_shape_yet():
+    mapper, midi = make_mapper(continuous_mode=True)
+    unrecognized = build_hand(thumb=1, index=1, middle=0, ring=0, pinky=0)
+    events1 = mapper.process_frame({"Left": unrecognized, "Right": RIGHT_HAND}, timestamp=0.0)
+    events2 = mapper.process_frame({"Left": unrecognized, "Right": RIGHT_HAND}, timestamp=0.1)
+    assert events1 == []
+    assert events2 == []
+    assert midi.events == []

@@ -62,6 +62,13 @@ exactly the same until you opt in:
 - **`--velocity`** — the distance between your left and right wrists sets the
   MIDI velocity when a chord strikes, and sends a continuous volume CC (7)
   while it's held — bring your hands together/apart to swell the volume.
+- **`--continuous`** — replaces the strum-to-start / shape-change-to-release
+  model above with a chord that sounds continuously: as soon as both hands
+  resolve to a full chord it starts, and keeps sounding, re-striking only
+  when the resolved chord (root, octave, quality, and inversion/extension if
+  enabled) actually changes — so moving your hands is heard as the sound
+  morphing live, with no strum needed and nothing to release except moving
+  a hand out of frame.
 
 All classifications are debounced (default: 4 consecutive stable frames) and
 zone boundaries use hysteresis (including a wrap-around-safe version for the
@@ -148,7 +155,8 @@ python hand_tracker.py --midi --debounce-frames 6  # require more stable frames 
 python hand_tracker.py --midi --inversion
 python hand_tracker.py --midi --extension --splayed-extension 6th
 python hand_tracker.py --midi --velocity
-python hand_tracker.py --midi --inversion --extension --velocity   # everything on
+python hand_tracker.py --midi --continuous         # continuous sound, no strum needed
+python hand_tracker.py --midi --continuous --inversion --extension --velocity   # everything on
 ```
 
 ## Controls

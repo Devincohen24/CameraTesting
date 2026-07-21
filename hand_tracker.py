@@ -127,6 +127,11 @@ def main():
     parser.add_argument("--velocity", action="store_true",
                         help="With --midi: left/right wrist distance sets MIDI velocity "
                              "on strike and a continuous volume CC while held. Off by default.")
+    parser.add_argument("--continuous", action="store_true",
+                        help="With --midi: chord sounds continuously and re-strikes only "
+                             "when root/quality/inversion/extension actually change, instead "
+                             "of needing a strum to start it or a shape change to release it. "
+                             "Off by default.")
     args = parser.parse_args()
 
     mp_hands = mp.solutions.hands
@@ -149,6 +154,7 @@ def main():
                 extension_enabled=args.extension,
                 splayed_extension=args.splayed_extension,
                 velocity_enabled=args.velocity,
+                continuous_mode=args.continuous,
             ),
             midi_out=midi_out,
         )
@@ -214,11 +220,12 @@ def main():
                         if args.velocity:
                             extras.append(f"vel {event['velocity']}")
                         extra_text = f" [{', '.join(extras)}]" if extras else ""
+                        label = "PLAYING" if args.continuous else "STRUM"
                         chord_status = (
-                            f"STRUM: {event['quality']} (root pc {event['root_pc']}, "
+                            f"{label}: {event['quality']} (root pc {event['root_pc']}, "
                             f"oct {event['octave']}) notes={event['notes']}{extra_text}"
                         )
-                        chord_status_ttl = 45  # frames to keep the strum flash visible
+                        chord_status_ttl = 45  # frames to keep the status flash visible
                     elif event["type"] == "note_off":
                         chord_status = f"released: {event['notes']}"
                         chord_status_ttl = 20
